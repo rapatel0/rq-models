@@ -337,8 +337,8 @@ if $IS_MTP_MODEL; then
     CMD+=(
       --model-draft "$DRAFT_PATH"
       --n-gpu-layers-draft 99
-      --draft-max "$MTP_DRAFT_N_MAX"
-      --draft-min 1
+      --spec-draft-n-max "$MTP_DRAFT_N_MAX"
+      --spec-draft-n-min 1
     )
     # Quantize the draft KV too — with --swa-full the draft also caches all
     # layers at full context, so this is non-trivial VRAM on a 24 GB card.
