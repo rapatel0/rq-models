@@ -94,6 +94,14 @@ existingHfTokenSecret: ""    # if set, expects key `token`
 # Extra raw flags appended to llama-server invocation.
 extraArgs: ""
 
+# Extra environment variables injected verbatim into the server container.
+# Useful for runtime knobs the chart doesn't model explicitly, e.g. selecting a
+# two-model MTP draft without rebuilding the image:
+#   extraEnv:
+#     - {name: DRAFT_MODEL_REPO, value: unsloth/gemma-4-E4B-it-GGUF}
+#     - {name: DRAFT_MODEL_FILE, value: gemma-4-E4B-it-UD-Q4_K_XL.gguf}
+extraEnv: []
+
 # Pod-level security context. Local hostPath / local-static-provisioner PVs
 # arrive owned by root with no fsGroup remap; the image's `llm` user can't
 # write to them. Default to root for portability across both PV kinds. If

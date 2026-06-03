@@ -199,7 +199,15 @@ DRAFT_PATH=""
 
 if [[ "$MODEL_NAME" == *-mtp ]]; then
   IS_MTP_MODEL=true
-  if [[ -n "${DRAFTS[$MODEL_NAME]+x}" ]]; then
+  if [[ -n "${DRAFT_MODEL_FILE:-}" ]]; then
+    # Runtime override (env): choose the draft GGUF without rebuilding the image.
+    # DRAFT_MODEL_REPO=LOCAL (default) means it is pre-staged on the volume;
+    # otherwise it is an HF repo to download.
+    IS_TWO_MODEL_MTP=true
+    DRAFT_REPO="${DRAFT_MODEL_REPO:-LOCAL}"
+    DRAFT_FILE="${DRAFT_MODEL_FILE}"
+    DRAFT_PATH="/models/${DRAFT_FILE}"
+  elif [[ -n "${DRAFTS[$MODEL_NAME]+x}" ]]; then
     # Two-model speculative decoding: a separate draft GGUF, not a bundled head.
     IS_TWO_MODEL_MTP=true
     IFS='|' read -r DRAFT_REPO DRAFT_FILE <<< "${DRAFTS[$MODEL_NAME]}"
@@ -211,10 +219,16 @@ if [[ "$MODEL_NAME" == *-mtp ]]; then
 fi
 
 # Spec-decode rollback of rejected draft tokens needs partial sequence removal,
-# which RotorQuant compressed KV (planar/iso) does not support. Force f16 KV.
-if $IS_TWO_MODEL_MTP && [[ "$KV_CACHE" != "f16" ]]; then
-  echo "NOTE: two-model MTP requires f16 KV (rejected-draft rollback); overriding KV '$KV_CACHE' -> f16." >&2
-  KV_CACHE="f16"
+# which RotorQuant compressed KV (planar/iso/tbq) does not support. Default to
+# q8_0: removable AND ~half the VRAM of f16, which matters because Gemma ISWA
+# forces --swa-full (all layers cache full context). Respect an explicitly
+# requested standard (already-removable) KV type.
+if $IS_TWO_MODEL_MTP; then
+  case "$KV_CACHE" in
+    f16|bf16|q8_0|q5_0|q5_1|q4_0|q4_1) : ;;  # already supports seq_rm
+    *) echo "NOTE: two-model MTP KV '$KV_CACHE' can't do rejected-draft rollback; overriding -> q8_0." >&2
+       KV_CACHE="q8_0" ;;
+  esac
 fi
 
 if $IS_MTP_MODEL; then
@@ -269,7 +283,7 @@ if $IS_TWO_MODEL_MTP; then
   fi
   if [ ! -f "$DRAFT_PATH" ]; then
     echo "ERROR: two-model MTP needs draft GGUF '$DRAFT_PATH', but it is not present." >&2
-    echo "Stage it on the model volume (convert google/gemma-4-31B-it-assistant via the hydrate job)." >&2
+    echo "Set DRAFT_MODEL_REPO/DRAFT_MODEL_FILE to an HF GGUF, or pre-stage the file on the volume." >&2
     exit 1
   fi
   echo "Draft model: $DRAFT_PATH ($(du -h "$DRAFT_PATH" | cut -f1))"
@@ -326,6 +340,11 @@ if $IS_MTP_MODEL; then
       --draft-max "$MTP_DRAFT_N_MAX"
       --draft-min 1
     )
+    # Quantize the draft KV too — with --swa-full the draft also caches all
+    # layers at full context, so this is non-trivial VRAM on a 24 GB card.
+    if help_has_word "cache-type-k-draft"; then
+      CMD+=(--cache-type-k-draft "$KV_CACHE" --cache-type-v-draft "$KV_CACHE")
+    fi
     if help_has_word "draft-p-min"; then
       CMD+=(--draft-p-min "$MTP_DRAFT_P_MIN")
     fi
