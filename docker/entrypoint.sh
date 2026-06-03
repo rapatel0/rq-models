@@ -78,13 +78,21 @@ declare -A MODELS=(
   [dsv4-flash-q5]="tecaprovn/deepseek-v4-flash-gguf|DeepSeekV4-Flash-158B-Q5_K_M.gguf|32768|"
 )
 
-# ── Draft (assistant) models for two-model speculative decoding ──────────────
-# Used by "-mtp" entries that speculate with a SEPARATE draft GGUF (llama.cpp
-# --model-draft) rather than a bundled MTP head. Format: HF_REPO_or_LOCAL|FILENAME.
-# "LOCAL" means the file is pre-staged on the model volume (e.g. the gated
-# google/gemma-4-31B-it-assistant base checkpoint converted to GGUF by hydrate).
+# ── Draft models for two-model speculative decoding ─────────────────────────
+# Used by "-mtp" entries that speculate with a SEPARATE standalone draft GGUF
+# (llama.cpp --model-draft) rather than a bundled MTP head. Format: HF_REPO|FILENAME
+# ("LOCAL" = pre-staged on the model volume).
+#
+# NOTE: Google's purpose-built MTP drafter (google/gemma-4-31B-it-assistant,
+# arch Gemma4AssistantForCausalLM) is an ACTIVATION-COUPLED head — it consumes
+# the target's last-layer hidden states (backbone_hidden_size=5376) and cannot
+# run standalone. llama.cpp --model-draft runs the draft independently, so the
+# coupled assistant is unusable here; true Gemma-4 MTP needs vLLM/transformers.
+# The substitute below is a standalone same-family small model (vocab 262144
+# matches the 31B target) for standard spec decode. UNTESTED — verify acceptance
+# with scripts/mtp_probe.py before relying on it.
 declare -A DRAFTS=(
-  [gemma4-31b-mtp]="LOCAL|gemma-4-31B-it-assistant-Q8_0.gguf"
+  [gemma4-31b-mtp]="unsloth/gemma-4-E2B-it-GGUF|gemma-4-E2B-it-UD-Q4_K_XL.gguf"
 )
 
 # ── Parse env vars ──────────────────────────────────────────────────────────
