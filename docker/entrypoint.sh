@@ -51,6 +51,17 @@ declare -A MODELS=(
   [qwen3.5-27b-reasoning]="mradermacher/Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-i1-GGUF|Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled-i1-Q4_K_M.gguf|114688|"
   [gemma4-26b]="unsloth/gemma-4-26B-A4B-it-GGUF|gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf|114688|--samplers top_p,top_k,temperature --temp 1.0 --top-p 0.95 --top-k 64"
 
+  # ── Gemma 4 31B dense ────────────────────────────────────────────────
+  # 24 GB (RTX 4090): UD-Q4_K_XL 18.8 GB (non-MTP baseline) / UD-Q3_K_XL 15.4 GB.
+  [gemma4-31b]="unsloth/gemma-4-31B-it-GGUF|gemma-4-31B-it-UD-Q4_K_XL.gguf|114688|--samplers top_p,top_k,temperature --temp 1.0 --top-p 0.95 --top-k 64"
+  [gemma4-31b-q3]="unsloth/gemma-4-31B-it-GGUF|gemma-4-31B-it-UD-Q3_K_XL.gguf|65536|--samplers top_p,top_k,temperature --temp 1.0 --top-p 0.95 --top-k 64"
+  # MTP via two-model speculative decoding with google/gemma-4-31B-it-assistant as
+  # the drafter (no bundled MTP head; no published assistant GGUF — converted locally
+  # and staged on the model volume, see DRAFTS map). Target Q3_K_XL to leave room for
+  # f16 KV (spec-decode rollback needs partial seq removal, which RotorQuant compressed
+  # KV cannot do) plus --swa-full (Gemma ISWA). Drafter is ~0.5 GB so VRAM is comfortable.
+  [gemma4-31b-mtp]="unsloth/gemma-4-31B-it-GGUF|gemma-4-31B-it-UD-Q3_K_XL.gguf|65536|--samplers top_p,top_k,temperature --temp 1.0 --top-p 0.95 --top-k 64"
+
   # 16 GB GPUs (imatrix quants — fit with usable context)
   [qwen3.5-27b-q3]="unsloth/Qwen3.5-27B-GGUF|Qwen3.5-27B-UD-Q3_K_XL.gguf|28672|"
   [qwen3.5-27b-q3-xxs]="unsloth/Qwen3.5-27B-GGUF|Qwen3.5-27B-UD-IQ3_XXS.gguf|57344|"
@@ -65,6 +76,15 @@ declare -A MODELS=(
   [dsv4-flash]="tecaprovn/deepseek-v4-flash-gguf|DeepSeekV4-Flash-158B-Q4_K_M.gguf|32768|"
   [dsv4-flash-q3]="tecaprovn/deepseek-v4-flash-gguf|DeepSeekV4-Flash-158B-Q3_K_M.gguf|32768|"
   [dsv4-flash-q5]="tecaprovn/deepseek-v4-flash-gguf|DeepSeekV4-Flash-158B-Q5_K_M.gguf|32768|"
+)
+
+# ── Draft (assistant) models for two-model speculative decoding ──────────────
+# Used by "-mtp" entries that speculate with a SEPARATE draft GGUF (llama.cpp
+# --model-draft) rather than a bundled MTP head. Format: HF_REPO_or_LOCAL|FILENAME.
+# "LOCAL" means the file is pre-staged on the model volume (e.g. the gated
+# google/gemma-4-31B-it-assistant base checkpoint converted to GGUF by hydrate).
+declare -A DRAFTS=(
+  [gemma4-31b-mtp]="LOCAL|gemma-4-31B-it-assistant-Q8_0.gguf"
 )
 
 # ── Parse env vars ──────────────────────────────────────────────────────────
@@ -165,11 +185,28 @@ MODEL_PATH="/models/${FILENAME}"
 KV_CACHE_REQUESTED="$KV_CACHE"
 KV_CACHE="$(normalize_kv_cache_type "$KV_CACHE_REQUESTED")"
 IS_MTP_MODEL=false
+IS_TWO_MODEL_MTP=false
 MTP_SPEC_TYPE_RESOLVED=""
+DRAFT_PATH=""
 
 if [[ "$MODEL_NAME" == *-mtp ]]; then
   IS_MTP_MODEL=true
-  MTP_SPEC_TYPE_RESOLVED="$(resolve_mtp_spec_type)"
+  if [[ -n "${DRAFTS[$MODEL_NAME]+x}" ]]; then
+    # Two-model speculative decoding: a separate draft GGUF, not a bundled head.
+    IS_TWO_MODEL_MTP=true
+    IFS='|' read -r DRAFT_REPO DRAFT_FILE <<< "${DRAFTS[$MODEL_NAME]}"
+    DRAFT_PATH="/models/${DRAFT_FILE}"
+  else
+    # Bundled MTP head (e.g. Qwen MTP GGUFs): resolve --spec-type spelling.
+    MTP_SPEC_TYPE_RESOLVED="$(resolve_mtp_spec_type)"
+  fi
+fi
+
+# Spec-decode rollback of rejected draft tokens needs partial sequence removal,
+# which RotorQuant compressed KV (planar/iso) does not support. Force f16 KV.
+if $IS_TWO_MODEL_MTP && [[ "$KV_CACHE" != "f16" ]]; then
+  echo "NOTE: two-model MTP requires f16 KV (rejected-draft rollback); overriding KV '$KV_CACHE' -> f16." >&2
+  KV_CACHE="f16"
 fi
 
 if $IS_MTP_MODEL; then
@@ -214,6 +251,22 @@ else
   echo "Model already downloaded: $MODEL_PATH ($(du -h "$MODEL_PATH" | cut -f1))"
 fi
 
+# ── Resolve / verify draft model for two-model MTP ──────────────────────────
+if $IS_TWO_MODEL_MTP; then
+  if [ "$DRAFT_REPO" != "LOCAL" ] && [ ! -f "$DRAFT_PATH" ]; then
+    echo "Downloading draft model: $DRAFT_FILE from $DRAFT_REPO"
+    HF_DRAFT_ARGS=(download "$DRAFT_REPO" "$DRAFT_FILE" --local-dir /models)
+    [ -n "${HF_TOKEN:-}" ] && HF_DRAFT_ARGS+=(--token "$HF_TOKEN")
+    hf "${HF_DRAFT_ARGS[@]}"
+  fi
+  if [ ! -f "$DRAFT_PATH" ]; then
+    echo "ERROR: two-model MTP needs draft GGUF '$DRAFT_PATH', but it is not present." >&2
+    echo "Stage it on the model volume (convert google/gemma-4-31B-it-assistant via the hydrate job)." >&2
+    exit 1
+  fi
+  echo "Draft model: $DRAFT_PATH ($(du -h "$DRAFT_PATH" | cut -f1))"
+fi
+
 # ── Build server command ────────────────────────────────────────────────────
 CMD=(
   /app/bin/llama-server
@@ -255,15 +308,34 @@ fi
 # Enable MTP speculative decoding for MTP model entries. llama.cpp renamed this
 # mode from "mtp" to "draft-mtp"; resolve_mtp_spec_type handles both builds.
 if $IS_MTP_MODEL; then
-  CMD+=(
-    --spec-type "$MTP_SPEC_TYPE_RESOLVED"
-    --spec-draft-n-max "$MTP_DRAFT_N_MAX"
-  )
-
-  if help_has_word "spec-draft-p-min"; then
-    CMD+=(--spec-draft-p-min "$MTP_DRAFT_P_MIN")
-  elif [ -n "${MTP_DRAFT_P_MIN:-}" ]; then
-    echo "WARN: llama-server does not advertise --spec-draft-p-min; ignoring MTP_DRAFT_P_MIN." >&2
+  if $IS_TWO_MODEL_MTP; then
+    # Two-model speculative decoding: separate draft GGUF on the same GPU.
+    # --swa-full is mandatory for Gemma ISWA so seq_rm works for positions
+    # outside the sliding window (else spec decode silently disables itself).
+    CMD+=(
+      --model-draft "$DRAFT_PATH"
+      --n-gpu-layers-draft 99
+      --draft-max "$MTP_DRAFT_N_MAX"
+      --draft-min 1
+    )
+    if help_has_word "draft-p-min"; then
+      CMD+=(--draft-p-min "$MTP_DRAFT_P_MIN")
+    fi
+    if help_has_word "swa-full"; then
+      CMD+=(--swa-full)
+    fi
+  else
+    # Bundled MTP head (Qwen MTP GGUFs). llama.cpp renamed this mode from
+    # "mtp" to "draft-mtp"; resolve_mtp_spec_type handles both builds.
+    CMD+=(
+      --spec-type "$MTP_SPEC_TYPE_RESOLVED"
+      --spec-draft-n-max "$MTP_DRAFT_N_MAX"
+    )
+    if help_has_word "spec-draft-p-min"; then
+      CMD+=(--spec-draft-p-min "$MTP_DRAFT_P_MIN")
+    elif [ -n "${MTP_DRAFT_P_MIN:-}" ]; then
+      echo "WARN: llama-server does not advertise --spec-draft-p-min; ignoring MTP_DRAFT_P_MIN." >&2
+    fi
   fi
 
   if is_truthy "$NO_WARMUP"; then
@@ -300,7 +372,11 @@ else
   echo "║  KV Cache: $KV_CACHE / $KV_CACHE (RotorQuant)"
 fi
 if $IS_MTP_MODEL; then
-  echo "║  MTP:      $MTP_SPEC_TYPE_RESOLVED, draft-n-max=$MTP_DRAFT_N_MAX, draft-p-min=$MTP_DRAFT_P_MIN"
+  if $IS_TWO_MODEL_MTP; then
+    echo "║  MTP:      two-model draft=$DRAFT_FILE, draft-max=$MTP_DRAFT_N_MAX, draft-p-min=$MTP_DRAFT_P_MIN, swa-full"
+  else
+    echo "║  MTP:      $MTP_SPEC_TYPE_RESOLVED, draft-n-max=$MTP_DRAFT_N_MAX, draft-p-min=$MTP_DRAFT_P_MIN"
+  fi
 fi
 echo "║  Context:  $CTX tokens"
 echo "║  Parallel: $PARALLEL slots"
