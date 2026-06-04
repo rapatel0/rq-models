@@ -225,9 +225,19 @@ fi
 # requested standard (already-removable) KV type.
 if $IS_TWO_MODEL_MTP; then
   case "$KV_CACHE" in
-    f16|bf16|q8_0|q5_0|q5_1|q4_0|q4_1) : ;;  # already supports seq_rm
-    *) echo "NOTE: two-model MTP KV '$KV_CACHE' can't do rejected-draft rollback; overriding -> q8_0." >&2
-       KV_CACHE="q8_0" ;;
+    f16|bf16|q8_0|q5_0|q5_1|q4_0|q4_1) : ;;  # per-token formats: seq_rm-safe
+    *) if is_truthy "${MTP_KV_ALLOW_NONREMOVABLE:-}"; then
+         # Opt-in escape hatch for experiments. RotorQuant block-quantized KV
+         # (planar/iso/tbq, 128 tok/block + deferred F16) may not support the
+         # partial seq_rm that spec-decode rollback needs — a broken rollback
+         # CORRUPTS output SILENTLY. Verify with a non-spec-vs-spec greedy
+         # bit-compare before trusting this.
+         echo "WARN: spec decode with non-removable KV '$KV_CACHE' (MTP_KV_ALLOW_NONREMOVABLE=1)." >&2
+         echo "WARN: seq_rm may be unsupported — verify greedy output equals the non-spec baseline." >&2
+       else
+         echo "NOTE: two-model MTP KV '$KV_CACHE' can't do rejected-draft rollback; overriding -> q8_0." >&2
+         KV_CACHE="q8_0"
+       fi ;;
   esac
 fi
 
